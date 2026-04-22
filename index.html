@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>TTS Reader (streaming)</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mozilla/readability@0.5.0/Readability.js"></script>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; max-width: 900px; margin: 2em auto; padding: 0 1em; color: #222; }
+  h2 { margin-bottom: 4px; }
+  .subtitle { color: #666; font-size: 13px; margin-bottom: 20px; }
+  textarea { width: 100%; box-sizing: border-box; font-size: 14px; padding: 10px; border: 1px solid #ccc; border-radius: 6px; font-family: inherit; }
+  .row { margin: 10px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button { padding: 7px 14px; font-size: 14px; cursor: pointer; border: 1px solid #bbb; background: #f8f8f8; border-radius: 5px; }
+  button:hover:not(:disabled) { background: #eef; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary { background: #2a6cdf; color: white; border-color: #1f58b8; }
+  button.primary:hover:not(:disabled) { background: #1f58b8; }
+  select, input[type=range], input[type=file] { font-size: 14px; padding: 4px; }
+  #status { color: #666; font-size: 13px; margin-left: 8px; }
+  #status.err { color: #c00; }
+  #status.ok { color: #2a7a2a; }
+  #status.working { color: #c90; }
+  label { font-size: 13px; }
+  optgroup { font-weight: 600; }
+  .backend-tabs { display: flex; gap: 2px; border-bottom: 2px solid #e0e0e0; margin-bottom: 16px; }
+  .tab { padding: 8px 18px; cursor: pointer; border-radius: 6px 6px 0 0; font-size: 14px; font-weight: 500; color: #666; }
+  .tab.active { background: #2a6cdf; color: white; }
+  .tab.disabled { opacity: 0.4; cursor: not-allowed; }
+  .backend-info { font-size: 12px; color: #888; background: #f7f7f9; padding: 10px; border-radius: 6px; margin-bottom: 12px; }
+  .progress-panel { background: #f7f7f9; border: 1px solid #e0e0e0; border-radius: 8px; padding: 12px; margin: 12px 0; display: none; }
+  .progress-panel.active { display: block; }
+  .progress-bar-bg { height: 8px; background: #e0e0e0; border-radius: 4px; overflow: hidden; margin: 8px 0; }
+  .progress-bar { height: 100%; background: #2a6cdf; transition: width 0.3s; width: 0%; }
+  .progress-text { font-size: 13px; color: #555; }
+  .now-playing { font-size: 12px; color: #666; margin-top: 6px; font-style: italic; max-height: 60px; overflow-y: auto; }
+  .hint { font-size: 12px; color: #888; }
+  audio { width: 100%; margin-top: 10px; }
+</style>
+</head>
+<body>
+
+<h2>🎙 TTS Reader</h2>
+<div class="subtitle">macOS say (live) + Kokoro neural (streaming chunks)</div>
+
+<div class="backend-tabs">
+  <div class="tab active" id="tab-say" onclick="setBackend('say')">🍎 macOS Voices</div>
+  <div class="tab" id="tab-kokoro" onclick="setBackend('kokoro')">🧠 Kokoro Neural</div>
+</div>
+
+<div class="backend-info" id="backendInfo"></div>
+
+<div class="row">
+  <label>Voice:</label>
+  <select id="voice" style="min-width: 340px;"></select>
+  <span id="voiceCount" class="hint"></span>
+</div>
+
+<div class="row" id="rateRow">
+  <label>Speed: <input id="rate" type="range" min="120" max="360" step="10" value="200" style="width: 200px;"></label>
+  <span id="rateVal">200 wpm</span>
+</div>
+
+<div class="row">
+  <button class="primary" id="playBtn" onclick="play()">▶ Speak</button>
+  <button id="stopBtn" onclick="stop()">⏹ Stop</button>
+  <button id="dlBtn" onclick="download()">💾 Save as file</button>
+  <span id="status"></span>
+</div>
+
+<div class="progress-panel" id="progressPanel">
+  <div class="progress-text" id="progressText">Starting...</div>
+  <div class="progress-bar-bg"><div class="progress-bar" id="progressBar"></div></div>
+  <div class="now-playing" id="nowPlaying"></div>
+</div>
+
+<audio id="player" controls style="display:none"></audio>
+
+<div class="row">
+  <label>Load PDF:</label>
+  <input type="file" id="pdfFile" accept="application/pdf">
+</div>
+
+<textarea id="text" rows="16" placeholder="Paste text or upload a PDF above.">Hello! Try the macOS tab for live playback, or Kokoro for neural quality. Kokoro now splits your text into chunks, generates each one, and starts playing as soon as the first chunk is ready.</textarea>
+
+<script>
+  let currentBackend = 'say';
+  let voiceData = { say: [], kokoro: [], kokoro_available: false };
+  let currentJob = null;  // { id, chunks: [{blob, text}], nextToReceive, nextToPlay, polling, pollTimer }
+
+  const voiceSel = document.getElementById('voice');
+  const status = document.getElementById('status');
+  const player = document.getElementById('player');
+  const playBtn = document.getElementById('playBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const dlBtn = document.getElementById('dlBtn');
+  const backendInfo = document.getElementById('backendInfo');
+  const progressPanel = document.getElementById('progressPanel');
+  const progressText = document.getElementById('progressText');
+  const progressBar = document.getElementById('progressBar');
+  const nowPlaying = document.getElementById('nowPlaying');
+
+  function setStatus(msg, type) { status.textContent = msg; status.className = type || ''; }
+
+  async function loadVoices() {
+    try {
+      const res = await fetch('/api/voices');
+      voiceData = await res.json();
+      if (!voiceData.kokoro_available) {
+        const tab = document.getElementById('tab-kokoro');
+        tab.classList.add('disabled');
+        tab.onclick = () => alert('Kokoro not installed. Run: bash setup.sh');
+      }
+      renderVoices();
+    } catch (err) { setStatus('Could not load voices', 'err'); }
+  }
+
+  function setBackend(backend) {
+    if (backend === 'kokoro' && !voiceData.kokoro_available) return;
+    currentBackend = backend;
+    document.getElementById('tab-say').classList.toggle('active', backend === 'say');
+    document.getElementById('tab-kokoro').classList.toggle('active', backend === 'kokoro');
+    document.getElementById('rateRow').style.display = backend === 'say' ? 'flex' : 'none';
+    playBtn.textContent = backend === 'say' ? '▶ Speak' : '▶ Generate & Play';
+    renderVoices();
+    updateBackendInfo();
+  }
+
+  function updateBackendInfo() {
+    if (currentBackend === 'say') {
+      backendInfo.innerHTML = '<strong>macOS say:</strong> Streams directly — instant start. Uses your Premium/Enhanced voices.';
+    } else {
+      backendInfo.innerHTML = '<strong>Kokoro neural (streaming):</strong> Splits text into paragraphs, generates each chunk, starts playing as soon as the first is ready. Live progress below. You can play/pause/scrub as chunks arrive.';
+    }
+  }
+
+  function renderVoices() {
+    voiceSel.innerHTML = '';
+    if (currentBackend === 'say') {
+      const groups = { premium: [], enhanced: [], default: [] };
+      voiceData.say.forEach(v => groups[v.quality].push(v));
+      function addGroup(label, items) {
+        if (!items.length) return;
+        const og = document.createElement('optgroup'); og.label = label;
+        items.forEach(v => {
+          const opt = document.createElement('option');
+          opt.value = v.id; opt.textContent = `${v.name} (${v.lang})`;
+          og.appendChild(opt);
+        });
+        voiceSel.appendChild(og);
+      }
+      addGroup('⭐ Premium', groups.premium);
+      addGroup('✨ Enhanced', groups.enhanced);
+      addGroup('Default', groups.default);
+      const counts = [];
+      if (groups.premium.length) counts.push(`${groups.premium.length} Premium`);
+      if (groups.enhanced.length) counts.push(`${groups.enhanced.length} Enhanced`);
+      counts.push(`${groups.default.length} default`);
+      document.getElementById('voiceCount').textContent = counts.join(' · ');
+      if (groups.premium.length) voiceSel.value = groups.premium[0].id;
+      else if (groups.enhanced.length) voiceSel.value = groups.enhanced[0].id;
+    } else {
+      const voices = voiceData.kokoro;
+      const us = voices.filter(v => v.lang === 'en-US');
+      const uk = voices.filter(v => v.lang === 'en-GB');
+      function addGroup(label, items) {
+        if (!items.length) return;
+        const og = document.createElement('optgroup'); og.label = label;
+        items.forEach(v => {
+          const opt = document.createElement('option');
+          opt.value = v.id; opt.textContent = v.name;
+          og.appendChild(opt);
+        });
+        voiceSel.appendChild(og);
+      }
+      addGroup('🇺🇸 American English', us);
+      addGroup('🇬🇧 British English', uk);
+      document.getElementById('voiceCount').textContent = `${voices.length} neural voices`;
+    }
+  }
+
+  document.getElementById('rate').addEventListener('input', e => {
+    document.getElementById('rateVal').textContent = e.target.value + ' wpm';
+  });
+
+  // ============ Streaming Kokoro playback ============
+
+  function b64ToBlob(b64, mime='audio/wav') {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
+  }
+
+  function playNextChunkWhenReady() {
+    if (!currentJob) return;
+    if (currentJob.nextToPlay >= currentJob.chunks.length) return;
+    if (!player.paused && player.src && !player.ended) return;
+    const chunk = currentJob.chunks[currentJob.nextToPlay];
+    if (!chunk) return;
+    const url = URL.createObjectURL(chunk.blob);
+    player.src = url;
+    player.style.display = 'block';
+    nowPlaying.textContent = `Now playing chunk ${currentJob.nextToPlay + 1}: "${chunk.text.slice(0, 120)}${chunk.text.length > 120 ? '…' : ''}"`;
+    currentJob.nextToPlay++;
+    player.play().catch(e => console.warn('play failed:', e));
+  }
+
+  player.addEventListener('ended', () => {
+    if (currentJob) playNextChunkWhenReady();
+  });
+
+  async function pollJob() {
+    if (!currentJob || !currentJob.polling) return;
+    try {
+      const res = await fetch(`/api/job/${currentJob.id}?since=${currentJob.nextToReceive}`);
+      const data = await res.json();
+
+      for (const c of (data.new_chunks || [])) {
+        if (c.error) {
+          console.warn('chunk error:', c.error);
+        } else {
+          currentJob.chunks.push({ blob: b64ToBlob(c.audio_b64), text: c.text });
+        }
+        currentJob.nextToReceive = c.idx + 1;
+      }
+
+      const total = data.total || 0;
+      const done = data.done_count || 0;
+      progressBar.style.width = total ? `${(done / total) * 100}%` : '0%';
+      const modeLabel = currentJob.downloadMode ? ' (preparing download)' : '';
+      progressText.textContent = `Generated ${done}${total ? '/' + total : ''} chunks${modeLabel} · status: ${data.status}`;
+
+      // Auto-play next chunk only in playback mode
+      if (!currentJob.downloadMode && (!player.src || player.ended)) {
+        playNextChunkWhenReady();
+      }
+
+      if (data.status === 'done' || data.status === 'error' || data.status === 'cancelled') {
+        currentJob.polling = false;
+        playBtn.disabled = false; dlBtn.disabled = false;
+        if (data.status === 'done') {
+          setStatus(`✓ All ${done} chunks generated`, 'ok');
+          if (currentJob.downloadMode) await triggerDownloadIfReady();
+        } else if (data.status === 'error') {
+          setStatus('Error: ' + (data.error || 'unknown'), 'err');
+        } else {
+          setStatus('Cancelled', '');
+        }
+        return;
+      }
+      setTimeout(pollJob, 700);
+    } catch (err) {
+      console.error('poll failed:', err);
+      setTimeout(pollJob, 2000);
+    }
+  }
+
+  async function play() {
+    const text = document.getElementById('text').value.trim();
+    if (!text) { setStatus('No text', 'err'); return; }
+    const voice = voiceSel.value;
+
+    if (currentBackend === 'say') {
+      const rate = document.getElementById('rate').value;
+      setStatus(`Speaking with ${voice}...`, 'ok');
+      try {
+        const res = await fetch('/api/speak', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, voice, rate })
+        });
+        const data = await res.json();
+        if (!data.ok) setStatus('Error: ' + data.error, 'err');
+      } catch (err) { setStatus('Error: ' + err.message, 'err'); }
+    } else {
+      // Start a streaming job
+      if (currentJob && currentJob.polling) {
+        await fetch(`/api/cancel/${currentJob.id}`, { method: 'POST' });
+      }
+      playBtn.disabled = true; dlBtn.disabled = true;
+      progressPanel.classList.add('active');
+      progressBar.style.width = '0%';
+      progressText.textContent = 'Starting...';
+      nowPlaying.textContent = '';
+      setStatus('Generating (streaming)...', 'working');
+      try {
+        const res = await fetch('/api/synthesize_stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text, voice })
+        });
+        const data = await res.json();
+        if (!data.ok) { setStatus('Error: ' + data.error, 'err'); playBtn.disabled = false; dlBtn.disabled = false; return; }
+        currentJob = { id: data.job_id, chunks: [], nextToReceive: 0, nextToPlay: 0, polling: true };
+        pollJob();
+      } catch (err) {
+        setStatus('Error: ' + err.message, 'err');
+        playBtn.disabled = false; dlBtn.disabled = false;
+      }
+    }
+  }
+
+  async function stop() {
+    if (currentBackend === 'say') {
+      await fetch('/api/stop', { method: 'POST' });
+      setStatus('Stopped');
+    } else {
+      if (currentJob) {
+        await fetch(`/api/cancel/${currentJob.id}`, { method: 'POST' });
+        currentJob.polling = false;
+      }
+      player.pause();
+      playBtn.disabled = false; dlBtn.disabled = false;
+      setStatus('Stopped');
+    }
+  }
+
+  async function download() {
+    const text = document.getElementById('text').value.trim();
+    if (!text) { setStatus('No text', 'err'); return; }
+    const voice = voiceSel.value;
+
+    if (currentBackend === 'say') {
+      // say backend: single-shot (it's fast)
+      const rate = document.getElementById('rate').value;
+      dlBtn.disabled = true;
+      setStatus('Generating audio file...', 'working');
+      try {
+        const res = await fetch('/api/synthesize', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ backend: 'say', text, voice, rate })
+        });
+        if (!res.ok) { const err = await res.json(); setStatus('Error: ' + err.error, 'err'); return; }
+        const ext = res.headers.get('X-Audio-Ext') || 'aiff';
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = `speech.${ext}`; a.click();
+        URL.revokeObjectURL(url);
+        setStatus(`Saved speech.${ext} (${Math.round(blob.size/1024)} KB)`, 'ok');
+      } catch (err) { setStatus('Error: ' + err.message, 'err'); }
+      finally { dlBtn.disabled = false; }
+      return;
+    }
+
+    // Kokoro: use streaming endpoint with live progress, then stitch at the end
+    if (currentJob && currentJob.polling) {
+      await fetch(`/api/cancel/${currentJob.id}`, { method: 'POST' });
+    }
+    playBtn.disabled = true; dlBtn.disabled = true;
+    progressPanel.classList.add('active');
+    progressBar.style.width = '0%';
+    progressText.textContent = 'Starting generation for download...';
+    nowPlaying.textContent = '';
+    setStatus('Generating audio file (streaming)...', 'working');
+
+    try {
+      const res = await fetch('/api/synthesize_stream', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, voice })
+      });
+      const data = await res.json();
+      if (!data.ok) { setStatus('Error: ' + data.error, 'err'); playBtn.disabled = false; dlBtn.disabled = false; return; }
+      // Start polling in "download only" mode — no auto-playback
+      currentJob = {
+        id: data.job_id, chunks: [], nextToReceive: 0, nextToPlay: 0,
+        polling: true, downloadMode: true,
+      };
+      pollJob();
+    } catch (err) {
+      setStatus('Error: ' + err.message, 'err');
+      playBtn.disabled = false; dlBtn.disabled = false;
+    }
+  }
+
+  async function triggerDownloadIfReady() {
+    // Called from pollJob when a download-mode job finishes
+    if (!currentJob || !currentJob.downloadMode) return;
+    setStatus('Stitching final audio file...', 'working');
+    try {
+      const res = await fetch(`/api/job/${currentJob.id}/download`);
+      if (!res.ok) { const err = await res.json(); setStatus('Download error: ' + err.error, 'err'); return; }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = 'speech.wav'; a.click();
+      URL.revokeObjectURL(url);
+      setStatus(`✓ Saved speech.wav (${Math.round(blob.size/1024)} KB)`, 'ok');
+    } catch (err) { setStatus('Error: ' + err.message, 'err'); }
+  }
+
+  // ============ PDF ============
+  if (typeof pdfjsLib !== 'undefined') {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+  }
+
+  function extractPageText(items) {
+    let text = ''; let lastItem = null;
+    for (const item of items) {
+      if (!item.str && item.str !== ' ') continue;
+      const x = item.transform[4], y = item.transform[5];
+      if (lastItem) {
+        const lastY = lastItem.transform[5];
+        const lastEndX = lastItem.transform[4] + (lastItem.width || 0);
+        if (Math.abs(lastY - y) > 2) {
+          if (text.endsWith('-') && !text.endsWith('--')) text = text.slice(0, -1);
+          else text += ' ';
+        } else {
+          const gap = x - lastEndX;
+          const avg = (lastItem.width || 0) / Math.max(lastItem.str.length, 1);
+          if (gap > avg * 0.3 && !text.endsWith(' ')) text += ' ';
+        }
+      }
+      text += item.str; lastItem = item;
+    }
+    return text;
+  }
+
+  document.getElementById('pdfFile').addEventListener('change', async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    setStatus('Loading PDF...');
+    try {
+      const buf = await file.arrayBuffer();
+      const pdf = await pdfjsLib.getDocument({ data: buf }).promise;
+      let full = '';
+      for (let i = 1; i <= pdf.numPages; i++) {
+        const page = await pdf.getPage(i);
+        const content = await page.getTextContent();
+        full += extractPageText(content.items) + '\n\n';
+        setStatus(`Loading PDF... page ${i}/${pdf.numPages}`);
+      }
+      full = full.replace(/[ \t]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n');
+      document.getElementById('text').value = full.trim();
+      setStatus(`Loaded ${pdf.numPages} pages`, 'ok');
+    } catch (err) { setStatus('PDF error: ' + err.message, 'err'); }
+  });
+
+  updateBackendInfo();
+  loadVoices();
+</script>
+
+</body>
+</html>
